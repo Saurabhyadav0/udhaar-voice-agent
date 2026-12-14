@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Munim ji: udhaar khata voice agent</title>
+<style>
+  :root { --bg:#faf7f2; --ink:#1f1d1a; --muted:#6b655c; --line:#e4ddd2; --accent:#b4441d; --ok:#2f7a3b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui, "Noto Sans Devanagari", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:12px; }
+  header h1 { font-size:20px; margin:0; }
+  header span { color:var(--muted); font-size:14px; }
+  main { display:grid; grid-template-columns: 1.3fr 1fr; gap:20px; padding:20px; max-width:1100px; margin:auto; }
+  @media (max-width: 800px) { main { grid-template-columns:1fr; } }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:16px; }
+  #mic { width:100%; padding:18px; font-size:18px; border:0; border-radius:10px; background:var(--accent); color:#fff; cursor:pointer; }
+  #mic.on { background:var(--ok); }
+  #status { color:var(--muted); font-size:14px; margin:10px 0; min-height:20px; }
+  #interim { color:var(--muted); font-style:italic; min-height:22px; }
+  #log { height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-top:8px; }
+  .msg { padding:8px 12px; border-radius:10px; max-width:85%; line-height:1.4; }
+  .me { align-self:flex-end; background:#f1ece4; }
+  .bot { align-self:flex-start; background:#fbeee7; }
+  .tools { font-size:12px; color:var(--muted); align-self:flex-start; font-family: ui-monospace, monospace; }
+  .pending { border:2px dashed var(--accent); padding:10px; border-radius:10px; margin-top:10px; display:none; }
+  form { display:flex; gap:8px; margin-top:10px; }
+  form input { flex:1; padding:10px; border:1px solid var(--line); border-radius:8px; font-size:15px; }
+  form button { padding:10px 14px; border:1px solid var(--line); border-radius:8px; background:#fff; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; font-size:15px; }
+  td, th { text-align:left; padding:7px 4px; border-bottom:1px solid var(--line); }
+  td.amt { text-align:right; font-variant-numeric: tabular-nums; }
+  .due { color:var(--accent); font-weight:600; }
+  a.wa { display:inline-block; margin-top:8px; padding:8px 12px; background:#25d366; color:#fff; border-radius:8px; text-decoration:none; }
+  small { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>मुनीम जी</h1>
+  <span>बोलकर उधार खाता: "रमेश के खाते में ढाई सौ लिख दो"</span>
+</header>
+<main>
+  <section class="card">
+    <button id="mic">🎙️ बात शुरू करें</button>
+    <div id="status">Chrome में खोलें। माइक की अनुमति दें।</div>
+    <div id="interim"></div>
+    <div class="pending" id="pending"></div>
+    <div id="reminders"></div>
+    <div id="log"></div>
+    <form id="typed"><input id="typedText" placeholder="या यहाँ लिखें (शोर ज़्यादा हो तो)"><button>भेजें</button></form>
+    <small id="lat"></small>
+  </section>
+  <section class="card">
+    <h3 style="margin-top:0">खाता (बाकी)</h3>
+    <table><thead><tr><th>ग्राहक</th><th>आखिरी</th><th class="amt">बाकी</th></tr></thead><tbody id="dues"></tbody></table>
+  </section>
+</main>
+<script>
+const SID = crypto.randomUUID();
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false, speaking = false, tSpeechEnd = 0;
+
+function add(cls, text) { const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text; $('log').appendChild(d); $('log').scrollTop = 1e9; return d; }
+function toolLine(calls) { if (!calls.length) return; const d = document.createElement('div'); d.className = 'tools'; d.textContent = calls.map(c => c.tool + (c.output && c.output.error ? ' ✗ ' + c.output.error : ' ✓')).join(' · '); $('log').appendChild(d); }
+
+function hindiVoice() { return speechSynthesis.getVoices().find(v => v.lang === 'hi-IN') || null; }
+function speak(text) {
+  return new Promise(res => {
+    if (!text) return res();
+    const u = new SpeechSynthesisUtterance(text); u.lang = 'hi-IN'; u.rate = 1.05;
+    const v = hindiVoice(); if (v) u.voice = v;
+    speaking = true; if (rec && listening) rec.abort();   // don't transcribe our own voice
+    u.onend = u.onerror = () => { speaking = false; res(); if (listening) startRec(); };
+    speechSynthesis.speak(u);
+  });
+}
+
+async function send(text, conf, alts) {
+  add('me', text); $('status').textContent = 'सोच रहा हूँ…';
+  const t0 = performance.now();
+  const r = await fetch('/api/turn', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ session_id: SID, text, stt_confidence: conf ?? null, stt_alternatives: alts || [] }) });
+  const out = await r.json();
+  const total = Math.round(performance.now() - (tSpeechEnd || t0));
+  toolLine(out.tool_calls); add('bot', out.reply || '…');
+  $('lat').textContent = `LLM ${out.llm_ms} ms · बोलने के बाद जवाब तक ${total} ms`;
+  const p = out.pending;
+  $('pending').style.display = p ? 'block' : 'none';
+  if (p) $('pending').textContent = `पुष्टि बाकी: ${p.name} · ${p.kind === 'credit' ? 'उधार' : 'जमा'} ₹${p.amount}${p.items ? ' · ' + p.items : ''}  (हाँ / नहीं बोलें)`;
+  $('reminders').innerHTML = '';
+  for (const m of out.reminders || []) { const a = document.createElement('a'); a.className = 'wa'; a.href = m.whatsapp_link; a.target = '_blank'; a.textContent = `WhatsApp याद दिलाएँ: ${m.name} (₹${m.balance})`; $('reminders').appendChild(a); }
+  refresh(); $('status').textContent = listening ? 'सुन रहा हूँ…' : '';
+  await speak(out.reply);
+}
+
+async function refresh() {
+  const d = await (await fetch('/api/ledger')).json();
+  $('dues').innerHTML = d.dues.map(c => `<tr><td>${c.name}${c.phone ? '' : ' <small>(नंबर नहीं)</small>'}</td><td>${c.last_entry || '-'}</td><td class="amt ${c.balance > 0 ? 'due' : ''}">₹${c.balance}</td></tr>`).join('');
+}
+
+function startRec() {
+  if (!SR) { $('status').textContent = 'इस ब्राउज़र में आवाज़ पहचान नहीं है। Chrome इस्तेमाल करें या नीचे लिखें।'; return; }
+  rec = new SR(); rec.lang = 'hi-IN'; rec.interimResults = true; rec.maxAlternatives = 3; rec.continuous = false;
+  rec.onresult = e => {
+    const r = e.results[e.results.length - 1];
+    if (!r.isFinal) { $('interim').textContent = r[0].transcript; return; }
+    $('interim').textContent = ''; tSpeechEnd = performance.now();
+    const alts = Array.from(r).slice(1).map(a => a.transcript);
+    send(r[0].transcript, r[0].confidence, alts);
+  };
+  rec.onend = () => { if (listening && !speaking) setTimeout(() => { if (listening && !speaking) try { rec.start(); } catch (_) {} }, 250); };
+  rec.onerror = e => { if (e.error !== 'no-speech' && e.error !== 'aborted') $('status').textContent = 'माइक त्रुटि: ' + e.error; };
+  try { rec.start(); $('status').textContent = 'सुन रहा हूँ…'; } catch (_) {}
+}
+
+$('mic').onclick = () => {
+  listening = !listening;
+  $('mic').classList.toggle('on', listening);
+  $('mic').textContent = listening ? '🟢 सुन रहा हूँ (रोकने के लिए दबाएँ)' : '🎙️ बात शुरू करें';
+  if (listening) startRec(); else { rec && rec.abort(); $('status').textContent = ''; }
+};
+$('typed').onsubmit = e => { e.preventDefault(); const t = $('typedText').value.trim(); if (t) { $('typedText').value = ''; send(t); } };
+speechSynthesis.onvoiceschanged = () => {};
+refresh();
+</script>
+</body>
+</html>
